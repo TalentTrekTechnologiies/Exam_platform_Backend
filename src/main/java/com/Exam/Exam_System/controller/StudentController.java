@@ -668,6 +668,37 @@ public class StudentController {
             @RequestParam(required = false, defaultValue = "candidate submitted") String reason) {
 
         accessGuard.requireOwnAttempt(attemptId);
+
+        /*
+         * A candidate's own Submit opens at half the paper's time.
+         *
+         * Papers were being submitted within a minute of opening, with one
+         * answer or none -- a stray click, a confused candidate -- and a submit
+         * cannot be undone. The exam screen keeps the button disabled until
+         * then; this is the same rule where it cannot be bypassed by an old
+         * tab or a hand-made request. Only the candidate's own submit waits:
+         * time running out and repeated violations still end a paper whenever
+         * they happen.
+         */
+        if (reason == null || !reason.startsWith("auto-submit")) {
+            Attempt current = accessGuard.requireOwnAttemptEntity(attemptId);
+            if (current != null && "STARTED".equals(current.getStatus()) && current.getStartTime() != null) {
+                var exam = examRepository.findById(current.getExamId()).orElse(null);
+                if (exam != null && exam.getDuration() != null && exam.getDuration() > 0) {
+                    LocalDateTime opensAt = current.getStartTime().plusSeconds(exam.getDuration() * 30L);
+                    if (LocalDateTime.now().isBefore(opensAt)) {
+                        Map<String, Object> refused = new LinkedHashMap<>();
+                        refused.put("status", 409);
+                        refused.put("code", "SUBMIT_NOT_OPEN");
+                        refused.put("opensAt", opensAt);
+                        refused.put("message", "You can submit from " + opensAt.format(WHEN)
+                                + ", halfway through the exam. Keep working until then.");
+                        return ResponseEntity.status(HttpStatus.CONFLICT).body(refused);
+                    }
+                }
+            }
+        }
+
         Attempt attempt = attemptService.submitAttempt(attemptId, reason);
 
         Map<String, Object> body = new LinkedHashMap<>();
