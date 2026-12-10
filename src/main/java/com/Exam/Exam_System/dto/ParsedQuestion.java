@@ -46,11 +46,17 @@ public class ParsedQuestion {
      */
     private List<String> issues = new ArrayList<>();
 
-    /** False when something essential is missing; such a row cannot be imported. */
+    /**
+     * False when something essential is missing; such a row cannot be imported.
+     * A picture is content: a board or EAMCET-style paper prints every stem and
+     * option as an image, and requiring text marked all 960 of one such bank
+     * unusable.
+     */
     public boolean isUsable() {
-        return questionText != null && !questionText.isBlank()
-                && optionA != null && !optionA.isBlank()
-                && optionB != null && !optionB.isBlank();
+        boolean stem = (questionText != null && !questionText.isBlank()) || !images.isEmpty();
+        boolean a = (optionA != null && !optionA.isBlank()) || (optionAImage != null && !optionAImage.isBlank());
+        boolean b = (optionB != null && !optionB.isBlank()) || (optionBImage != null && !optionBImage.isBlank());
+        return stem && a && b;
     }
 
     public void addIssue(String issue) { issues.add(issue); }

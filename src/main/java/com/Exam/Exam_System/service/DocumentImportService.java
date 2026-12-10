@@ -91,6 +91,30 @@ public class DocumentImportService {
             Pattern.compile("^\\s*Question\\s+Number\\s*:\\s*(\\d{1,4})\\b.*$",
                     Pattern.CASE_INSENSITIVE);
 
+    // ── Numbered picture papers ("Question 12" / "(1)".."(4)" / "Answer: (3)") ──
+    //
+    // The layout colleges get from EAMCET-style question banks: a bare
+    // "Question 12" header, the stem and each option as a picture beside a
+    // numbered label "(1)".."(4)", then "Answer: (3)". The generic parser wants
+    // "12." and lettered options and so finds nothing -- a 960-question bank
+    // came back as zero questions.
+
+    /** "Question 12" on its own line. */
+    private static final Pattern NUMBERED_QUESTION =
+            Pattern.compile("^\\s*Question\\s+(\\d{1,4})\\s*[.:]?\\s*$", Pattern.CASE_INSENSITIVE);
+
+    /** "(1)".."(4)" or "(A)".."(D)", optionally followed by the option's text. */
+    private static final Pattern NUMBERED_OPTION =
+            Pattern.compile("^\\s*\\(([1-4A-Da-d])\\)\\s*(.*)$");
+
+    /** "Answer: (3)", "Ans - 3", "Answer : (C)". */
+    private static final Pattern NUMBERED_ANSWER =
+            Pattern.compile("^\\s*ans(?:wer)?\\s*[:\\-–]?\\s*\\(?([1-4A-Da-d])\\)?\\s*$", Pattern.CASE_INSENSITIVE);
+
+    /** "SECTION 1: MATHEMATICS (Questions 1 – 480 | 480 Questions)" -- the name is the part before any brackets. */
+    private static final Pattern NUMBERED_SECTION =
+            Pattern.compile("^\\s*SECTION\\s+\\w+\\s*[:\\-–]\\s*([^(]+?)\\s*(?:\\(.*)?$", Pattern.CASE_INSENSITIVE);
+
     /** "Correct Marks : 1 Wrong Marks : 0" - the per-question marking scheme. */
     private static final Pattern BOARD_MARKS =
             Pattern.compile("^\\s*Correct\\s+Marks\\s*:\\s*(-?[\\d.]+)\\s+Wrong\\s+Marks\\s*:\\s*(-?[\\d.]+)\\s*$",
@@ -131,6 +155,18 @@ public class DocumentImportService {
             List<String> documentWarnings,
             String sourceFileName) {}
 
+    /*
+     * A Word file is a zip, and POI refuses one with more than 1,000 entries as
+     * a possible zip bomb. A question paper with a picture for every stem and
+     * option is exactly that many and more: a 960-question EAMCET bank is 4,818
+     * entries, and was turned away as "potentially malicious". The count alone
+     * is raised; POI's other zip-bomb checks -- the inflation ratio, the size of
+     * any one entry -- still apply.
+     */
+    static {
+        org.apache.poi.openxml4j.util.ZipSecureFile.setMaxFileCount(20_000);
+    }
+
     public ImportPreview parse(MultipartFile file) {
         if (file == null || file.isEmpty()) {
             throw new IllegalArgumentException("No document was uploaded.");
@@ -170,6 +206,9 @@ public class DocumentImportService {
         // hundreds of empty questions.
         if (looksLikeBoardPaper(text)) {
             return buildFromBoardPaper(text, file.getOriginalFilename());
+        }
+        if (looksLikeNumberedPaper(text)) {
+            return buildFromNumberedPaper(text, file.getOriginalFilename());
         }
         return build(text, images, file.getOriginalFilename());
     }
@@ -486,6 +525,164 @@ public class DocumentImportService {
         log.info("Parsed {} board question(s) from {} - {} carried an answer key.",
                 questions.size(), fileName, keysFound);
         return new ImportPreview(questions, usable, attention, warnings, fileName);
+    }
+
+    /**
+     * Several "Question N" headers and several "Answer: (n)" lines. Both are
+     * demanded, so an ordinary paper that happens to say "Question 3" in its
+     * instructions is not sent down a parser built for another layout.
+     */
+    private static boolean looksLikeNumberedPaper(String text) {
+        int headers = 0, answers = 0;
+        for (String raw : text.split("\\r?\\n")) {
+            String line = raw.strip();
+            if (NUMBERED_QUESTION.matcher(line).matches()) headers++;
+            else if (NUMBERED_ANSWER.matcher(line).matches()) answers++;
+            if (headers >= 3 && answers >= 3) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Reads a numbered picture paper. A picture belongs to the label just
+     * before it: after "Question N" it is the stem, after "(2)" it is option B.
+     * Text works the same way, for papers that print some of it as text.
+     */
+    private ImportPreview buildFromNumberedPaper(String text, String fileName) {
+        List<ParsedQuestion> questions = new ArrayList<>();
+        List<String> warnings = new ArrayList<>();
+        ParsedQuestion current = null;
+        String currentSection = null;
+        int option = 0;            // 0 while reading the stem, 1-4 after an option label
+        boolean answered = false;  // past this question's "Answer:" line
+        int keysFound = 0;
+
+        for (String raw : text.split("\\r?\\n")) {
+            String line = raw.strip();
+            if (line.isEmpty()) continue;
+
+            Matcher section = NUMBERED_SECTION.matcher(line);
+            if (section.matches()) {
+                currentSection = titleCase(section.group(1).strip());
+                continue;
+            }
+
+            Matcher header = NUMBERED_QUESTION.matcher(line);
+            if (header.matches()) {
+                if (current != null) finishBoardQuestion(current, questions);
+                current = new ParsedQuestion();
+                current.setSourceNumber(Integer.parseInt(header.group(1)));
+                current.setSectionName(currentSection);
+                option = 0;
+                answered = false;
+                continue;
+            }
+            if (current == null) continue;   // the cover page, a contents table
+
+            // The answer line closes a question. What follows until the next
+            // "Question N" is the paper's own furniture -- a shift heading
+            // ("Mathematics - AP EAPCET 2025 - 21st May, Shift 1"), a closing
+            // answer-key table -- and was being read as the text of option 4:
+            // one bank put 5,870 characters of answer key into question 960's
+            // last option and failed to save.
+            if (answered) continue;
+
+            if (line.startsWith(IMAGE_MARKER)) {
+                String file = line.substring(IMAGE_MARKER.length()).strip();
+                if (file.isEmpty()) continue;
+                if (option == 0) current.getImages().add(file);
+                else if (optionImage(current, option) == null) setOptionImage(current, option, file);
+                continue;
+            }
+
+            Matcher answer = NUMBERED_ANSWER.matcher(line);
+            if (answer.matches()) {
+                current.setCorrectAnswer(letterOf(answer.group(1)));
+                keysFound++;
+                answered = true;
+                continue;
+            }
+
+            Matcher label = NUMBERED_OPTION.matcher(line);
+            if (label.matches()) {
+                option = indexOf(label.group(1));
+                String optionText = label.group(2).strip();
+                if (!optionText.isEmpty()) setOptionText(current, option, optionText);
+                continue;
+            }
+
+            // Plain text: the stem, or the option most recently labelled.
+            if (option == 0) {
+                String existing = current.getQuestionText();
+                current.setQuestionText(existing == null ? line : existing + " " + line);
+            } else {
+                String existing = optionText(current, option);
+                setOptionText(current, option, existing == null ? line : existing + " " + line);
+            }
+        }
+        if (current != null) finishBoardQuestion(current, questions);
+
+        warnings.add(questions.size() + " question(s) read from a numbered paper (\"Question N\", options (1)-(4), "
+                + "\"Answer: (n)\"). Pictures are imported as they are and appear to candidates exactly as printed.");
+        int missingKeys = questions.size() - keysFound;
+        if (missingKeys > 0) {
+            warnings.add(missingKeys + " question(s) had no answer line and need their correct answer set during review.");
+        }
+        int usable = (int) questions.stream().filter(ParsedQuestion::isUsable).count();
+        int attention = (int) questions.stream().filter(q -> !q.getIssues().isEmpty()).count();
+        log.info("Parsed {} numbered question(s) from {} - {} carried an answer.", questions.size(), fileName, keysFound);
+        return new ImportPreview(questions, usable, attention, warnings, fileName);
+    }
+
+    private static int indexOf(String label) {
+        char c = Character.toUpperCase(label.charAt(0));
+        return c >= 'A' && c <= 'D' ? c - 'A' + 1 : c - '0';
+    }
+
+    private static String letterOf(String label) {
+        return LETTERS_ABCD[indexOf(label) - 1];
+    }
+
+    /** "MATHEMATICS" -> "Mathematics"; a name already in mixed case is kept. */
+    private static String titleCase(String name) {
+        if (!name.equals(name.toUpperCase(Locale.ROOT))) return name;
+        StringBuilder out = new StringBuilder();
+        for (String word : name.toLowerCase(Locale.ROOT).split("\\s+")) {
+            if (word.isEmpty()) continue;
+            if (out.length() > 0) out.append(' ');
+            out.append(Character.toUpperCase(word.charAt(0))).append(word.substring(1));
+        }
+        return out.toString();
+    }
+
+    private static String optionImage(ParsedQuestion q, int index) {
+        return switch (index) {
+            case 1 -> q.getOptionAImage();
+            case 2 -> q.getOptionBImage();
+            case 3 -> q.getOptionCImage();
+            case 4 -> q.getOptionDImage();
+            default -> null;
+        };
+    }
+
+    private static String optionText(ParsedQuestion q, int index) {
+        return switch (index) {
+            case 1 -> q.getOptionA();
+            case 2 -> q.getOptionB();
+            case 3 -> q.getOptionC();
+            case 4 -> q.getOptionD();
+            default -> null;
+        };
+    }
+
+    private static void setOptionText(ParsedQuestion q, int index, String text) {
+        switch (index) {
+            case 1 -> q.setOptionA(text);
+            case 2 -> q.setOptionB(text);
+            case 3 -> q.setOptionC(text);
+            case 4 -> q.setOptionD(text);
+            default -> { }
+        }
     }
 
     /** True when a tick is printed immediately either side of the option number. */
