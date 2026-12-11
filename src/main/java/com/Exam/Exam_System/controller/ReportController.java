@@ -48,12 +48,19 @@ public class ReportController {
                    s.study_year,
                    a.status       AS attempt_status,
                    a.score,
-                   a.submitted_at
+                   a.submitted_at,
+                   paper.out_of
               FROM exam_student es
               JOIN students s ON s.id = es.student_id
               JOIN exams    e ON e.id = es.exam_id
               LEFT JOIN attempts a
                      ON a.student_id = es.student_id AND a.exam_id = es.exam_id
+              LEFT JOIN (SELECT aq.attempt_id, SUM(COALESCE(q.marks, 1)) AS out_of
+                           FROM attempts sat
+                           JOIN attempt_questions aq ON aq.attempt_id = sat.id
+                           JOIN questions q          ON q.id = aq.question_id
+                          WHERE sat.exam_id = ? AND sat.status = 'SUBMITTED'
+                          GROUP BY aq.attempt_id) paper ON paper.attempt_id = a.id
              WHERE es.exam_id = ? AND e.admin_id = ?
              ORDER BY s.hall_ticket
             """;
@@ -114,10 +121,10 @@ public class ReportController {
     public Map<String, Object> report(@PathVariable Long examId) {
         Exam exam = accessGuard.requireOwnedExam(examId);
 
-        // What the paper is out of, for the percentage. From the same
-        // description the candidate's briefing shows, so a paper that draws a
-        // set number of questions from a larger pool counts what was drawn,
-        // not everything in the bank.
+        // What a paper is out of as the exam is set now, for the headline. Each
+        // candidate's percentage is worked out from the paper they were given,
+        // which can differ: a draw count changed between two sittings must not
+        // rewrite the marks of the people who had already written.
         double totalMarks = 0;
         try {
             Object t = paperService.describeStructure(examId).get("totalMarks");
@@ -143,13 +150,16 @@ public class ReportController {
             row.put("score", submitted ? score : null);
             // Two decimals. Can be below zero on a paper with negative marking,
             // which is what the candidate actually scored, so it is not clamped.
-            row.put("percentage", submitted && score instanceof Number n && outOf > 0
-                    ? Math.round(n.doubleValue() / outOf * 10000) / 100.0
+            double own = rs.getDouble("out_of");
+            double paperMarks = own > 0 ? own : outOf;
+            row.put("outOf", submitted && paperMarks > 0 ? paperMarks : null);
+            row.put("percentage", submitted && score instanceof Number n && paperMarks > 0
+                    ? Math.round(n.doubleValue() / paperMarks * 10000) / 100.0
                     : null);
             Timestamp submittedAt = rs.getTimestamp("submitted_at");
             row.put("submittedAt", submittedAt == null ? null : submittedAt.toLocalDateTime());
             return row;
-        }, examId, exam.getAdminId());
+        }, examId, examId, exam.getAdminId());
 
         // Rank only the submitted candidates. Competition ranking, matching the
         // student-facing result page: equal scores share a rank and the next

@@ -78,66 +78,113 @@ public class PaperService {
         return !q.isCoding() && canonicalOptions(q).isEmpty();
     }
 
-    /**
-     * How many questions a paper for this exam should currently hold.
-     *
-     * The shape the settings describe, which is not necessarily the shape of a
-     * paper frozen last week. Unanswerable questions are excluded here for the
-     * same reason the freeze excludes them.
-     */
-    @Transactional(readOnly = true)
-    public int expectedPaperSize(Long examId) {
-        List<Question> questions = new ArrayList<>(questionRepository.findByExamId(examId));
-        questions.removeIf(this::unanswerable);
-
-        Map<Long, Integer> bank = new HashMap<>();
-        for (Question q : questions) bank.merge(q.getSectionId(), 1, Integer::sum);
-
+    /** How many questions each section sets per paper, for the sections that set fewer than all. */
+    private Map<Long, Integer> drawCounts(Long examId) {
         Map<Long, Integer> draws = new HashMap<>();
         for (Section s : sectionRepository.findByExamId(examId)) {
             if (s.getQuestionsToDraw() != null && s.getQuestionsToDraw() > 0) {
                 draws.put(s.getId(), s.getQuestionsToDraw());
             }
         }
+        return draws;
+    }
 
-        int total = 0;
-        for (Map.Entry<Long, Integer> e : bank.entrySet()) {
-            Integer draw = e.getKey() == null ? null : draws.get(e.getKey());
-            total += draw == null ? e.getValue() : Math.min(draw, e.getValue());
+    /** How many of a section's questions one candidate sits: never more than it holds. */
+    static int drawnFrom(int bank, Integer draw) {
+        return draw == null || draw <= 0 ? bank : Math.min(draw, bank);
+    }
+
+    /**
+     * The shape a paper for this exam should have now: section id (0 for
+     * questions outside any section) to the number of questions drawn from it.
+     *
+     * Not necessarily the shape of a paper frozen last week. Unanswerable
+     * questions are excluded for the same reason the freeze excludes them.
+     */
+    @Transactional(readOnly = true)
+    public Map<Long, Integer> expectedShape(Long examId) {
+        Map<Long, Integer> bank = new TreeMap<>();
+        for (Question q : questionRepository.findByExamId(examId)) {
+            if (!unanswerable(q)) bank.merge(q.getSectionId() == null ? 0L : q.getSectionId(), 1, Integer::sum);
         }
-        return total;
+        Map<Long, Integer> draws = drawCounts(examId);
+        bank.replaceAll((sectionId, held) -> drawnFrom(held, draws.get(sectionId)));
+        return bank;
+    }
+
+    /**
+     * The expected shape, remembered briefly.
+     *
+     * Asked once per candidate as a hall presses Start together, and working it
+     * out reads the whole question bank. Half a minute covers that burst.
+     */
+    private record Remembered(Map<Long, Integer> shape, long until) {}
+    private final Map<Long, Remembered> shapes = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final long SHAPE_TTL_MS = 30_000;
+
+    private Map<Long, Integer> recentShape(Long examId) {
+        long now = System.currentTimeMillis();
+        Remembered r = shapes.get(examId);
+        if (r == null || r.until() < now) {
+            r = new Remembered(expectedShape(examId), now + SHAPE_TTL_MS);
+            shapes.put(examId, r);
+        }
+        return r.shape();
+    }
+
+    /** The paper's settings changed: the next check must look at them afresh. */
+    public void settingsChanged(Long examId) {
+        if (examId != null) shapes.remove(examId);
+    }
+
+    /** A frozen paper's shape. A question deleted since shows up as section -1. */
+    private Map<Long, Integer> frozenShape(Long attemptId) {
+        Map<Long, Integer> shape = new TreeMap<>();
+        jdbcTemplate.query("""
+                SELECT CASE WHEN q.id IS NULL THEN -1 ELSE COALESCE(q.section_id, 0) END AS section, COUNT(*) AS held
+                  FROM attempt_questions aq
+                  LEFT JOIN questions q ON q.id = aq.question_id
+                 WHERE aq.attempt_id = ?
+                 GROUP BY section
+                """, rs -> { shape.put(rs.getLong("section"), rs.getInt("held")); }, attemptId);
+        return shape;
     }
 
     /**
      * Makes an unstarted paper match the exam as it is configured now.
      *
-     * Preparing papers deliberately leaves built ones alone, which is right for
-     * late enrolments and wrong the moment the paper's shape changes. An admin
-     * who prepares papers and then sets a section to draw twenty of seventy had
-     * every prepared candidate keep their seventy-question paper, and re-running
-     * Prepare Papers reported "already prepared" and changed nothing.
+     * Papers are prepared automatically as soon as an exam is published, so a
+     * section set to draw forty afterwards found every paper already holding
+     * all four hundred and eighty, and candidates sat those. This is checked
+     * on the schedule and again as a candidate presses Start, so the setting
+     * takes effect whenever it was made.
      *
-     * Only ever called for a PENDING attempt. A paper somebody is sitting, or
-     * has sat, is never rebuilt — their answers are keyed to the questions they
-     * were given, and swapping those out would destroy a real result.
+     * Only for a PENDING attempt. A paper somebody is sitting, or has sat, is
+     * never rebuilt: their answers are keyed to the questions they were given.
+     * The attempt's row is locked before anything is read, because Start
+     * updates that same row: whichever arrives second waits, and then sees
+     * what the first one did.
      *
      * @return true if the paper was discarded and built again.
      */
     @Transactional
     public boolean ensurePaperMatchesSettings(Long attemptId, Long examId) {
-        long have = attemptQuestionRepository.countByAttemptId(attemptId);
-        if (have == 0) {
+        List<String> status = jdbcTemplate.queryForList(
+                "SELECT status FROM attempts WHERE id = ? FOR UPDATE", String.class, attemptId);
+        if (status.isEmpty() || !"PENDING".equals(status.get(0))) return false;
+
+        Map<Long, Integer> have = frozenShape(attemptId);
+        if (have.isEmpty()) {
             buildPaper(attemptId, examId);
             return false;
         }
 
-        int want = expectedPaperSize(examId);
-        if (have == want) return false;
+        Map<Long, Integer> want = recentShape(examId);
+        if (want.isEmpty() || have.equals(want)) return false;
 
-        attemptQuestionRepository.deleteByAttemptId(attemptId);
+        jdbcTemplate.update("DELETE FROM attempt_questions WHERE attempt_id = ?", attemptId);
         buildPaper(attemptId, examId);
-        log.info("Rebuilt paper for attempt {} — was {} questions, settings now ask for {}.",
-                attemptId, have, want);
+        log.info("Rebuilt paper for attempt {}: was {}, settings now ask for {}.", attemptId, have, want);
         return true;
     }
 
@@ -183,12 +230,7 @@ public class PaperService {
         // How many of each section this candidate actually sits. A section left
         // unset draws its whole bank, which is what every exam did before this
         // existed and what most still want.
-        Map<Long, Integer> drawCounts = new HashMap<>();
-        for (Section s : sectionRepository.findByExamId(examId)) {
-            if (s.getQuestionsToDraw() != null && s.getQuestionsToDraw() > 0) {
-                drawCounts.put(s.getId(), s.getQuestionsToDraw());
-            }
-        }
+        Map<Long, Integer> drawCounts = drawCounts(examId);
 
         // Build the rows as plain tuples, then insert them in one JDBC batch.
         // AttemptQuestion uses IDENTITY id generation, which Hibernate cannot
@@ -208,10 +250,7 @@ public class PaperService {
             // different order. Asking for more than the bank holds takes the
             // bank: a section that loses a question the night before must not
             // stop every paper from freezing.
-            Integer draw = drawCounts.get(sectionId);
-            if (draw != null && draw < block.size()) {
-                block = block.subList(0, draw);
-            }
+            block = block.subList(0, drawnFrom(block.size(), drawCounts.get(sectionId)));
 
             for (Question q : block) {
                 List<String> letters = new ArrayList<>();
@@ -327,6 +366,9 @@ public class PaperService {
      * and the marking scheme. Used by the pre-exam briefing so a candidate knows
      * what they are walking into, the way a printed question paper's front page
      * would tell them.
+     *
+     * The paper, not the bank: a section holding 480 questions and setting 40
+     * is 40 questions here, because 40 is what the candidate will be given.
      */
     @Transactional(readOnly = true)
     public Map<String, Object> describeStructure(Long examId) {
@@ -345,6 +387,8 @@ public class PaperService {
         for (Question q : questions) {
             grouped.computeIfAbsent(q.getSectionId(), k -> new ArrayList<>()).add(q);
         }
+
+        Map<Long, Integer> draws = drawCounts(examId);
 
         List<Map<String, Object>> sections = new ArrayList<>();
         int totalQuestions = 0;
@@ -365,13 +409,21 @@ public class PaperService {
                 penalties.add(penalty);
             }
 
+            // Any n questions of a section come to the same marks when they are
+            // all worth the same. Where they are not, this is the average paper,
+            // and publishing warns that candidates' totals will differ.
+            int drawn = drawnFrom(block.size(), draws.get(entry.getKey()));
+            if (drawn < block.size()) {
+                blockMarks = Math.round(blockMarks / block.size() * drawn * 100) / 100.0;
+            }
+
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("name", sectionNames.getOrDefault(entry.getKey(), "General"));
-            row.put("questionCount", block.size());
+            row.put("questionCount", drawn);
             row.put("marks", blockMarks);
             sections.add(row);
 
-            totalQuestions += block.size();
+            totalQuestions += drawn;
             totalMarks += blockMarks;
         }
 

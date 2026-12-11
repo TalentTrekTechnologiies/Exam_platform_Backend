@@ -59,6 +59,7 @@ public class MonitorController {
                    a.score,
                    COALESCE(ans.answered, 0)    AS answered,
                    COALESCE(vio.violations, 0)  AS violations,
+                   COALESCE(vio.strikes, 0)     AS strikes,
                    ans.last_activity
               FROM exam_student es
               JOIN students s ON s.id = es.student_id
@@ -71,7 +72,8 @@ public class MonitorController {
                            FROM answers
                           WHERE selected_option IS NOT NULL
                           GROUP BY attempt_id) ans ON ans.attempt_id = a.id
-              LEFT JOIN (SELECT attempt_id, COUNT(*) AS violations
+              LEFT JOIN (SELECT attempt_id, COUNT(*) AS violations,
+                                SUM(CASE WHEN counted THEN 1 ELSE 0 END) AS strikes
                            FROM exam_violations
                           GROUP BY attempt_id) vio ON vio.attempt_id = a.id
              WHERE es.exam_id = ? AND e.admin_id = ?
@@ -145,6 +147,10 @@ public class MonitorController {
             // why somebody finished late has an answer.
             row.put("extendedSeconds", rs.getInt("extended_seconds"));
             row.put("answered", rs.getInt("answered"));
+            // Warnings given, which is what the limit of three applies to, and
+            // everything logged, which also holds camera notes and the extra
+            // events a single departure raises.
+            row.put("strikes", rs.getInt("strikes"));
             row.put("violations", rs.getInt("violations"));
             row.put("remainingSeconds", remaining);
             row.put("startedAt", startTime == null ? null : startTime.toLocalDateTime());

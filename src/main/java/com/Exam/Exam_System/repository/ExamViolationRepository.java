@@ -14,13 +14,10 @@ public interface ExamViolationRepository extends JpaRepository<ExamViolation, Lo
     long countByAttemptId(Long attemptId);
 
     /**
-     * Counts only the given event types.
-     *
-     * Used to tally the strikes that end an exam, so camera observations — which
-     * are probabilistic and review-only — can be recorded in full without ever
-     * contributing to auto-submission.
+     * The warnings that count toward ending the exam. Camera observations, and
+     * the extra browser events one departure raises, are recorded but not here.
      */
-    long countByAttemptIdAndTypeIn(Long attemptId, java.util.Collection<String> types);
+    long countByAttemptIdAndCountedTrue(Long attemptId);
 
     /**
      * The integrity report for one exam: every candidate who triggered a

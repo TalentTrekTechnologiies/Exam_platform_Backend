@@ -47,6 +47,13 @@ public class ExamViolation {
     @Column(name = "detail", length = 300)
     private String detail;
 
+    /**
+     * Whether the candidate was given a warning for this event. Null on rows
+     * written before this was recorded.
+     */
+    @Column(name = "counted")
+    private Boolean counted;
+
     /** Server time, not the candidate's clock — their machine is not trusted. */
     @Column(name = "occurred_at", nullable = false)
     private LocalDateTime occurredAt;
@@ -72,6 +79,9 @@ public class ExamViolation {
 
     public String getDetail() { return detail; }
     public void setDetail(String detail) { this.detail = detail; }
+
+    public Boolean getCounted() { return counted; }
+    public void setCounted(Boolean counted) { this.counted = counted; }
 
     public LocalDateTime getOccurredAt() { return occurredAt; }
     public void setOccurredAt(LocalDateTime occurredAt) { this.occurredAt = occurredAt; }

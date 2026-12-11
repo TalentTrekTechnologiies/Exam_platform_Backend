@@ -34,9 +34,17 @@ public class ProctoringService {
         this.attemptCache = attemptCache;
     }
 
-    /** Records one event and returns the candidate's running total. */
+    /**
+     * Records one event and returns how many warnings now stand.
+     *
+     * One departure is reported by several browser events at once (leaving
+     * fullscreen, a blur, a tab change), and the candidate is warned once for
+     * it. `counted` says which event that was, so what the invigilator reads
+     * is the number of warnings given and not the number of events behind
+     * them. Null when an older page reported it without saying.
+     */
     @Transactional
-    public long record(Long attemptId, String type, Integer occurrence, String detail) {
+    public long record(Long attemptId, String type, Integer occurrence, String detail, Boolean counted) {
         AttemptCache.AttemptMeta meta = attemptCache.get(attemptId);
 
         ExamViolation v = new ExamViolation();
@@ -45,6 +53,8 @@ public class ProctoringService {
         v.setExamId(meta.examId());
         v.setType(type);
         v.setOccurrence(occurrence);
+        // Only leaving the exam is ever a warning, whatever the page claims.
+        v.setCounted(counted == null ? null : counted && STRIKE_TYPES.contains(type));
         // Trimmed: this is an audit note, not a channel for arbitrary payloads.
         v.setDetail(detail == null ? null : detail.substring(0, Math.min(detail.length(), 300)));
         // Server time deliberately — the candidate's clock is not evidence.
@@ -57,7 +67,13 @@ public class ProctoringService {
         // observations are stored in full for an invigilator to review, but a
         // probabilistic "no face detected" must never push a real candidate
         // toward having their exam ended.
-        return violationRepository.countByAttemptIdAndTypeIn(attemptId, STRIKE_TYPES);
+        return strikes(attemptId);
+    }
+
+    /** The warnings that count toward the limit on this paper. */
+    @Transactional(readOnly = true)
+    public long strikes(Long attemptId) {
+        return violationRepository.countByAttemptIdAndCountedTrue(attemptId);
     }
 
     @Transactional(readOnly = true)

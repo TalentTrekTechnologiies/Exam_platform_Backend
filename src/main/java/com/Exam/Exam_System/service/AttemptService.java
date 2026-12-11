@@ -185,17 +185,6 @@ public class AttemptService {
     }
 
     /**
-     * Builds attempts and freezes papers for every candidate assigned to an exam,
-     * ahead of the sitting. Run this the night before.
-     *
-     * The work at slot-open is otherwise enormous: at national scale, 100,000
-     * candidates each freezing a 180-row paper is 18 million inserts crammed into
-     * the seconds after the clock opens. Doing it in advance leaves Start as a
-     * single row update. Idempotent, so it can be re-run safely as late
-     * registrations come in.
-     */
-    @Transactional
-    /**
      * Papers for the candidates of an exam who have none yet, and nothing else.
      *
      * The automatic counterpart to prepareAttempts: it runs on publishing and
@@ -236,6 +225,53 @@ public class AttemptService {
         return made;
     }
 
+    /**
+     * Brings every unstarted paper of an exam in line with its settings.
+     * Each paper is its own transaction, so a candidate pressing Start waits
+     * for their own paper at most, never for the whole hall's.
+     *
+     * @return how many had to be built again.
+     */
+    public int refreshUnstarted(Long examId) {
+        List<Long> waiting = jdbcTemplate.queryForList(
+                "SELECT id FROM attempts WHERE exam_id = ? AND status = 'PENDING'", Long.class, examId);
+        int rebuilt = 0;
+        for (Long attemptId : waiting) {
+            if (paperService.ensurePaperMatchesSettings(attemptId, examId)) rebuilt++;
+        }
+        if (rebuilt > 0) log.info("Rebuilt {} unstarted paper(s) for exam {} to match its settings.", rebuilt, examId);
+        return rebuilt;
+    }
+
+    /**
+     * The same for one candidate, as they press Start: the last moment the
+     * paper can still change.
+     *
+     * Called before the attempt is started and in a transaction of its own.
+     * Two neighbouring papers rebuilt in the same instant can deadlock, which
+     * the database settles by refusing one, so that one tries again.
+     */
+    public void refreshBeforeStart(Long attemptId, Long examId) {
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            try {
+                paperService.ensurePaperMatchesSettings(attemptId, examId);
+                return;
+            } catch (org.springframework.dao.ConcurrencyFailureException busy) {
+                log.warn("Paper check for attempt {} was refused a lock (try {}).", attemptId, attempt);
+            }
+        }
+    }
+
+    /**
+     * Builds attempts and freezes papers for every candidate assigned to an exam,
+     * ahead of the sitting. Run this the night before.
+     *
+     * The work at slot-open is otherwise enormous: at national scale, 100,000
+     * candidates each freezing a 180-row paper is 18 million inserts crammed into
+     * the seconds after the clock opens. Doing it in advance leaves Start as a
+     * single row update. Idempotent, so it can be re-run safely as late
+     * registrations come in.
+     */
     public Map<String, Object> prepareAttempts(Long examId) {
         List<ExamStudent> mappings = examStudentRepository.findByExamId(examId);
 

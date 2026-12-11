@@ -11,9 +11,11 @@ import org.springframework.stereotype.Service;
 public class SectionService {
 
     private final SectionRepository sectionRepository;
+    private final PaperService paperService;
 
-    public SectionService(SectionRepository sectionRepository) {
+    public SectionService(SectionRepository sectionRepository, PaperService paperService) {
         this.sectionRepository = sectionRepository;
+        this.paperService = paperService;
     }
 
     public Section createSection(Section section) {
@@ -34,7 +36,9 @@ public class SectionService {
         existing.setQuestionsToDraw(updatedSection.getQuestionsToDraw());
         existing.setDurationMinutes(updatedSection.getDurationMinutes());
 
-        return sectionRepository.save(existing);
+        Section saved = sectionRepository.save(existing);
+        paperService.settingsChanged(saved.getExamId());
+        return saved;
     }
 
     // ✅ NEW DELETE

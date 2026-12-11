@@ -463,6 +463,12 @@ public class StudentController {
                     + slot.getEndTime().format(WHEN) + ". Ask your invigilator.");
         }
 
+        // A paper prepared in advance, for an exam whose settings have changed
+        // since: the last chance to give them the paper the exam now describes.
+        if (existing != null && notYetStarted) {
+            attemptService.refreshBeforeStart(existing.getId(), examId);
+        }
+
         Attempt attempt = attemptService.startOrResume(studentId, examId, mapping.getSlotId());
 
         // Coming back after a dropped connection or a closed browser: give back
@@ -551,7 +557,7 @@ public class StudentController {
         try {
             if (sessionWatch.observe(attemptId, currentUser.session())) {
                 proctoringService.record(attemptId, "CONCURRENT_SESSION", null,
-                        "This hall ticket was answering from two devices at the same time.");
+                        "This hall ticket was answering from two devices at the same time.", false);
             }
         } catch (Exception e) {
             log.warn("Concurrent-session check failed for attempt {}: {}", attemptId, e.toString());
@@ -593,7 +599,8 @@ public class StudentController {
                 attemptId,
                 type,
                 occurrence == null ? null : Integer.parseInt(occurrence.toString()),
-                detail == null ? null : detail.toString());
+                detail == null ? null : detail.toString(),
+                request.get("counted") instanceof Boolean b ? b : null);
 
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("recorded", true);
@@ -603,6 +610,19 @@ public class StudentController {
         // warning dialog or the auto-submit countdown.
         body.put("countsTowardLimit", !isCameraObservation);
         return ResponseEntity.ok(body);
+    }
+
+    /**
+     * The warnings already held against this paper.
+     *
+     * The paper counts its own, in that browser's storage. Asked when it loads,
+     * so a candidate who signs in on another computer, or clears the browser,
+     * carries on from the warnings they had rather than from none.
+     */
+    @GetMapping("/strikes/{attemptId}")
+    public Map<String, Object> strikes(@PathVariable Long attemptId) {
+        accessGuard.requireOwnAttempt(attemptId);
+        return Map.of("strikes", proctoringService.strikes(attemptId));
     }
 
     /**

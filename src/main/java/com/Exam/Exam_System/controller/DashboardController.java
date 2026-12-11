@@ -47,17 +47,26 @@ public class DashboardController {
         Double avg = jdbc.queryForObject("""
                 SELECT COALESCE(ROUND(AVG(t.pct), 1), 0)
                   FROM (
-                        SELECT a.score / NULLIF(q.total, 0) * 100 AS pct
+                        SELECT a.score / NULLIF(SUM(COALESCE(q.marks, 1)), 0) * 100 AS pct
                           FROM attempts a
-                          JOIN exams e ON e.id = a.exam_id
-                          JOIN (SELECT exam_id, SUM(marks) AS total
-                                  FROM questions GROUP BY exam_id) q
-                            ON q.exam_id = a.exam_id
+                          JOIN exams e              ON e.id = a.exam_id
+                          JOIN attempt_questions aq ON aq.attempt_id = a.id
+                          JOIN questions q          ON q.id = aq.question_id
                          WHERE e.admin_id = ? AND a.status = 'SUBMITTED'
+                         GROUP BY a.id, a.score
                        ) t
                 """, Double.class, currentUser.adminId());
 
         return Map.of("average", avg == null ? 0.0 : avg);
+    }
+
+    /** Every question this institution holds, across its exams. */
+    @GetMapping("/questions/count")
+    public Map<String, Object> questionCount() {
+        Long count = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM questions q JOIN exams e ON e.id = q.exam_id WHERE e.admin_id = ?",
+                Long.class, currentUser.adminId());
+        return Map.of("count", count == null ? 0L : count);
     }
 
     /** The latest starts and submissions across this institution's exams. */
@@ -69,13 +78,13 @@ public class DashboardController {
                        a.status,
                        a.score,
                        COALESCE(a.submitted_at, a.start_time) AS happened_at,
-                       q.total AS paper_total
+                       (SELECT SUM(COALESCE(q.marks, 1))
+                          FROM attempt_questions aq
+                          JOIN questions q ON q.id = aq.question_id
+                         WHERE aq.attempt_id = a.id) AS paper_total
                   FROM attempts a
                   JOIN exams e    ON e.id = a.exam_id
                   JOIN students s ON s.id = a.student_id
-                  LEFT JOIN (SELECT exam_id, SUM(marks) AS total
-                               FROM questions GROUP BY exam_id) q
-                    ON q.exam_id = a.exam_id
                  WHERE e.admin_id = ?
                    AND a.status <> 'PENDING'
                  ORDER BY happened_at DESC
